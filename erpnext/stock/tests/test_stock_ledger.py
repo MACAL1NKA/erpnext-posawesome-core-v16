@@ -7,6 +7,40 @@ from erpnext.tests.utils import ERPNextTestSuite
 
 
 class TestRepostQueue(ERPNextTestSuite):
+	def test_pos_negative_stock_fallback_uses_cost_from_another_warehouse(self):
+		from frappe.utils import add_days, nowdate
+
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+		from erpnext.stock.stock_ledger import get_valuation_rate
+
+		item = make_item("_Test POS Companywide Valuation Item", {"is_stock_item": 1}).name
+		source_warehouse = "_Test Warehouse - _TC"
+		pos_warehouse = "_Test Warehouse 1 - _TC"
+		posting_date = nowdate()
+
+		make_stock_entry(
+			item_code=item,
+			target=source_warehouse,
+			qty=20,
+			basic_rate=14,
+			posting_date=add_days(posting_date, -1),
+		)
+
+		rate = get_valuation_rate(
+			item,
+			pos_warehouse,
+			"Sales Invoice",
+			None,
+			allow_zero_rate=True,
+			company="_Test Company",
+			raise_error_if_no_rate=False,
+			posting_datetime=f"{posting_date} 23:59:59",
+			use_company_wide_fallback=True,
+		)
+
+		self.assertEqual(rate, 14)
+
 	def test_entries_pop_in_posting_order_with_ties_in_insertion_order(self):
 		from erpnext.stock.stock_ledger import RepostQueue
 

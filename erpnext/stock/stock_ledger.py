@@ -1779,7 +1779,9 @@ class update_entries_after:
 				self.wh_data.valuation_rate = new_stock_value / new_stock_qty
 
 		if self.wh_data.valuation_rate is None and sle.voucher_detail_no:
-			allow_zero_rate = self.check_if_allow_zero_valuation_rate(sle.voucher_type, sle.voucher_detail_no)
+			allow_zero_rate = self.check_if_allow_zero_valuation_rate(
+				sle.voucher_type, sle.voucher_detail_no, sle
+			)
 			if not allow_zero_rate:
 				self.wh_data.valuation_rate = self.get_fallback_rate(sle)
 
@@ -2475,7 +2477,7 @@ class update_entries_after:
 			# allow zero valuration rate flag set
 			if not self.wh_data.valuation_rate and sle.voucher_detail_no:
 				allow_zero_valuation_rate = self.check_if_allow_zero_valuation_rate(
-					sle.voucher_type, sle.voucher_detail_no
+					sle.voucher_type, sle.voucher_detail_no, sle
 				)
 				if not allow_zero_valuation_rate:
 					self.wh_data.valuation_rate = self.get_fallback_rate(sle)
@@ -2502,7 +2504,7 @@ class update_entries_after:
 
 			def rate_generator() -> float:
 				allow_zero_valuation_rate = self.check_if_allow_zero_valuation_rate(
-					sle.voucher_type, sle.voucher_detail_no
+					sle.voucher_type, sle.voucher_detail_no, sle
 				)
 				if not allow_zero_valuation_rate:
 					return self.get_fallback_rate(sle)
@@ -2579,7 +2581,7 @@ class update_entries_after:
 		if self.wh_data.qty_after_transaction:
 			self.wh_data.valuation_rate = self.wh_data.stock_value / self.wh_data.qty_after_transaction
 
-	def check_if_allow_zero_valuation_rate(self, voucher_type, voucher_detail_no):
+	def check_if_allow_zero_valuation_rate(self, voucher_type, voucher_detail_no, sle=None):
 		ref_item_dt = ""
 
 		if voucher_type == "Stock Entry":
@@ -2588,7 +2590,47 @@ class update_entries_after:
 			ref_item_dt = voucher_type + " Item"
 
 		if ref_item_dt:
-			return frappe.db.get_value(ref_item_dt, voucher_detail_no, "allow_zero_valuation_rate")
+			allow_zero_rate = frappe.db.get_value(ref_item_dt, voucher_detail_no, "allow_zero_valuation_rate")
+			if not allow_zero_rate or voucher_type != "Sales Invoice":
+				return allow_zero_rate
+
+			# POS allows negative stock when the company setting permits it. Keep that
+			# behavior, but do not turn a sale into zero-cost COGS when another company
+			# warehouse has usable stock for the same item. This is checked again during
+			# reposting so historic POS entries can be corrected by Repost Item Valuation.
+			invoice = frappe.db.get_value(
+				"Sales Invoice", frappe.db.get_value(ref_item_dt, voucher_detail_no, "parent"),
+				["name", "is_pos", "company"], as_dict=True
+			)
+			if not invoice or not invoice.is_pos:
+				return allow_zero_rate
+
+			item_row = frappe.db.get_value(
+				ref_item_dt,
+				voucher_detail_no,
+				["item_code", "warehouse", "batch_no", "serial_and_batch_bundle"],
+				as_dict=True,
+			)
+			if not item_row or item_row.batch_no or item_row.serial_and_batch_bundle:
+				return allow_zero_rate
+
+			rate = get_valuation_rate(
+				item_row.item_code,
+				item_row.warehouse,
+				voucher_type,
+				invoice.name,
+				allow_zero_rate=True,
+				company=invoice.company,
+				fallbacks=True,
+				raise_error_if_no_rate=False,
+				posting_datetime=sle.posting_datetime if sle else None,
+				creation=sle.creation if sle else None,
+				use_company_wide_fallback=True,
+			)
+			if flt(rate) > 0:
+				return 0
+
+			return allow_zero_rate
 		else:
 			return 0
 
@@ -2605,6 +2647,11 @@ class update_entries_after:
 			company=sle.company,
 			posting_datetime=sle.posting_datetime,
 			creation=sle.creation,
+			use_company_wide_fallback=(
+				sle.voucher_type == "Sales Invoice"
+				and cint(frappe.db.get_value("Sales Invoice", sle.voucher_no, "is_pos"))
+				and not (sle.batch_no or sle.serial_no or sle.serial_and_batch_bundle)
+			),
 		)
 
 	def get_sle_before_datetime(self, args):
@@ -3021,6 +3068,92 @@ def get_prior_ledger_condition(table, posting_datetime, creation):
 	return table.posting_datetime <= posting_datetime
 
 
+def get_company_wide_valuation_rate(
+	item_code,
+	company,
+	exclude_warehouse=None,
+	voucher_type=None,
+	voucher_no=None,
+	posting_datetime=None,
+	creation=None,
+):
+	"""Return the weighted valuation of positive item stock in the company's other warehouses.
+
+	This is only a fallback for POS negative-stock costing. It is deliberately
+	calculated from ledger balances before the current transaction so later stock
+	and backdated entries do not change the cost used by an earlier sale.
+	"""
+	if not item_code or not company:
+		return 0.0
+
+	sle = frappe.qb.DocType("Stock Ledger Entry")
+	warehouse_query = (
+		frappe.qb.from_(sle)
+		.select(sle.warehouse)
+		.where(
+			(sle.item_code == item_code)
+			& (sle.company == company)
+			& (sle.is_cancelled == 0)
+		)
+		.distinct()
+	)
+	if exclude_warehouse:
+		warehouse_query = warehouse_query.where(sle.warehouse != exclude_warehouse)
+	if voucher_no:
+		warehouse_query = warehouse_query.where(
+			~((sle.voucher_no == voucher_no) & (sle.voucher_type == voucher_type))
+		)
+	if posting_datetime:
+		warehouse_query = warehouse_query.where(get_prior_ledger_condition(sle, posting_datetime, creation))
+
+	warehouses = [row.warehouse for row in warehouse_query.run(as_dict=True) if row.warehouse]
+	total_qty = 0.0
+	total_value = 0.0
+
+	for warehouse in warehouses:
+		balance_query = (
+			frappe.qb.from_(sle)
+			.select(sle.qty_after_transaction, sle.stock_value, sle.valuation_rate)
+			.where(
+				(sle.item_code == item_code)
+				& (sle.company == company)
+				& (sle.warehouse == warehouse)
+				& (sle.is_cancelled == 0)
+			)
+		)
+		if voucher_no:
+			balance_query = balance_query.where(
+				~((sle.voucher_no == voucher_no) & (sle.voucher_type == voucher_type))
+			)
+		if posting_datetime:
+			balance_query = balance_query.where(get_prior_ledger_condition(sle, posting_datetime, creation))
+		balance_query = (
+			balance_query.orderby(sle.posting_datetime, order=Order.desc)
+			.orderby(sle.creation, order=Order.desc)
+			.limit(1)
+		)
+
+		balances = balance_query.run(as_dict=True)
+		if not balances:
+			continue
+
+		balance = balances[0]
+		qty = flt(balance.qty_after_transaction)
+		if qty <= 0:
+			continue
+
+		stock_value = flt(balance.stock_value)
+		if stock_value <= 0 and flt(balance.valuation_rate) > 0:
+			stock_value = qty * flt(balance.valuation_rate)
+		if stock_value <= 0:
+			continue
+
+		total_qty += qty
+		total_value += stock_value
+
+	return flt(total_value / total_qty) if total_qty else 0.0
+
+
 def get_valuation_rate(
 	item_code,
 	warehouse,
@@ -3035,6 +3168,7 @@ def get_valuation_rate(
 	serial_and_batch_bundle=None,
 	posting_datetime=None,
 	creation=None,
+	use_company_wide_fallback=False,
 ):
 	from erpnext.stock.serial_batch_bundle import BatchNoValuation
 
@@ -3113,9 +3247,24 @@ def get_valuation_rate(
 		)
 
 	if last_valuation_rate := last_sle_query.run():
-		return flt(last_valuation_rate[0][0])
+		last_rate = flt(last_valuation_rate[0][0])
+		if last_rate or not use_company_wide_fallback:
+			return last_rate
 
 	if fallbacks:
+		if use_company_wide_fallback:
+			company_wide_rate = get_company_wide_valuation_rate(
+				item_code,
+				company,
+				exclude_warehouse=warehouse,
+				voucher_type=voucher_type,
+				voucher_no=voucher_no,
+				posting_datetime=posting_datetime,
+				creation=creation,
+			)
+			if company_wide_rate:
+				return company_wide_rate
+
 		# If negative stock allowed, and item delivered without any incoming entry,
 		# system does not found any SLE, then take valuation rate from Item
 		if rate := (

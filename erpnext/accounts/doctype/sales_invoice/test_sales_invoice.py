@@ -1451,6 +1451,83 @@ class TestSalesInvoice(ERPNextTestSuite):
 
 		self.validate_pos_gl_entry(si, pos, 50)
 
+	@ERPNextTestSuite.change_settings("Stock Settings", {"allow_negative_stock": 1})
+	def test_pos_negative_stock_uses_companywide_cost_for_cogs(self):
+		from frappe.utils import add_days, nowdate
+
+		company = "_Test Company with perpetual inventory"
+		parent_warehouse = frappe.db.get_value(
+			"Warehouse", {"company": company, "is_group": 1}, "name"
+		)
+		pos_warehouse = frappe.get_doc(
+			{
+				"doctype": "Warehouse",
+				"warehouse_name": f"_Test POS Fallback {frappe.generate_hash(6)}",
+				"company": company,
+				"parent_warehouse": parent_warehouse,
+			}
+		).insert().name
+
+		item = make_item_for_si("_Test POS Companywide Cost Item", {"is_stock_item": 1})
+		make_stock_entry(
+			item_code=item.name,
+			company=company,
+			target="Stores - TCP1",
+			qty=20,
+			basic_rate=14,
+			cost_center="Main - TCP1",
+			posting_date=add_days(nowdate(), -1),
+		)
+
+		pos_profile = make_pos_profile(
+			company=company,
+			warehouse=pos_warehouse,
+			cost_center="Main - TCP1",
+			income_account="Sales - TCP1",
+			expense_account="Cost of Goods Sold - TCP1",
+		)
+		pos = create_sales_invoice(
+			company=company,
+			debit_to="Debtors - TCP1",
+			item_code=item.name,
+			warehouse=pos_warehouse,
+			income_account="Sales - TCP1",
+			expense_account="Cost of Goods Sold - TCP1",
+			cost_center="Main - TCP1",
+			qty=1,
+			rate=40,
+			update_stock=1,
+			do_not_save=True,
+		)
+		pos.is_pos = 1
+		pos.pos_profile = pos_profile.name
+		pos.update_stock = 1
+		pos.items[0].allow_zero_valuation_rate = 1
+		pos.append("payments", {"mode_of_payment": "Cash", "amount": 40})
+		pos.insert()
+		pos.submit()
+
+		sle = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_type": "Sales Invoice", "voucher_no": pos.name, "item_code": item.name},
+			["actual_qty", "stock_value_difference"],
+			as_dict=True,
+		)
+		self.assertEqual(sle.actual_qty, -1)
+		self.assertEqual(sle.stock_value_difference, -14)
+		self.assertEqual(
+			frappe.db.get_value(
+				"GL Entry",
+				{
+					"voucher_type": "Sales Invoice",
+					"voucher_no": pos.name,
+					"account": "Cost of Goods Sold - TCP1",
+				},
+				"debit",
+			),
+			14,
+		)
+
 	def test_pos_returns_with_repayment(self):
 		from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 
