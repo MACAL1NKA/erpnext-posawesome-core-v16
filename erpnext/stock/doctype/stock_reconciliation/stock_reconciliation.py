@@ -161,7 +161,7 @@ class StockReconciliation(StockController):
 			values_by_stock = self.get_dimension_values(rows, dimension.fieldname)
 			refused, other_values = [], []
 			for row in rows:
-				values = set().union(*(values_by_stock[stock] for stock in counted_stock[row.idx]))
+				values = set().union(*(values_by_stock[stock] for stock in counted_stock[row]))
 				if selected := row.get(dimension.source_fieldname):
 					if values - {selected}:
 						other_values.append(str(row.idx))
@@ -212,8 +212,8 @@ class StockReconciliation(StockController):
 
 	def get_counted_stock(
 		self, rows, bundle_fields=("current_serial_and_batch_bundle", "serial_and_batch_bundle")
-	) -> dict[int, set[tuple[str, str, str | None]]]:
-		"""Return the (item, warehouse, batch) each row counts, by row index.
+	) -> dict[StockReconciliationItem, set[tuple[str, str, str | None]]]:
+		"""Return the (item, warehouse, batch) each row counts.
 		The batch is None for a row that selects no batch."""
 		# a batch with a qty of zero is only in the new bundle
 		bundles = [row.get(field) for row in rows for field in bundle_fields]
@@ -231,9 +231,7 @@ class StockReconciliation(StockController):
 			# otherwise the batch is a leftover that the entries do not use
 			if row.use_serial_batch_fields and row.batch_no:
 				batches = batches | {row.batch_no}
-			counted_stock[row.idx] = {
-				(row.item_code, row.warehouse, batch_no) for batch_no in batches or {None}
-			}
+			counted_stock[row] = {(row.item_code, row.warehouse, batch_no) for batch_no in batches or {None}}
 
 		return counted_stock
 
@@ -1156,7 +1154,7 @@ class StockReconciliation(StockController):
 		counted_stock = self.get_counted_stock(rows)
 		first_rows = {}
 		for row in rows:
-			for stock in counted_stock[row.idx] & stock_on_hand:
+			for stock in counted_stock[row] & stock_on_hand:
 				if first_rows.setdefault(stock, row) is not row:
 					frappe.throw(
 						_("Row #{0}: Batch No {1} is already entered in another row.").format(
