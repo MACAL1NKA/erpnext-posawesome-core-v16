@@ -2024,7 +2024,7 @@ class AccountsController(TransactionBase):
 			round_off_cost_center,
 			round_off_for_opening,
 		) = get_round_off_account_and_cost_center(
-			self.company, "Purchase Invoice", self.name, self.use_company_roundoff_cost_center
+			self.company, self.doctype, self.name, self.use_company_roundoff_cost_center
 		)
 
 		precision_loss = self.get("base_net_total") - flt(

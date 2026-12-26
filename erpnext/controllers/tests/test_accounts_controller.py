@@ -21,7 +21,11 @@ from erpnext.buying.doctype.purchase_order.test_purchase_order import (
 	create_purchase_order,
 	prepare_data_for_internal_transfer,
 )
-from erpnext.controllers.accounts_controller import get_payment_term_details, get_payment_terms
+from erpnext.controllers.accounts_controller import (
+	AccountsController,
+	get_payment_term_details,
+	get_payment_terms,
+)
 from erpnext.projects.doctype.project.test_project import make_project
 from erpnext.tests.permission_test_utils import (
 	as_user,
@@ -108,6 +112,33 @@ class TestAccountsController(ERPNextTestSuite):
 				)
 				acc = frappe.get_doc("Account", name)
 			setattr(self, x.attribute_name, acc.name)
+
+	@patch("erpnext.controllers.accounts_controller.get_round_off_account_and_cost_center")
+	def test_precision_loss_round_off_uses_actual_invoice_doctype(self, get_round_off):
+		get_round_off.return_value = ("Round Off - _TC", self.cost_center, None)
+		invoice = frappe._dict(
+			{
+				"company": self.company,
+				"doctype": "Sales Invoice",
+				"name": "ACC-SINV-ROUND-OFF-TEST",
+				"use_company_roundoff_cost_center": 0,
+				"base_net_total": 0,
+				"net_total": 0,
+				"conversion_rate": 1,
+				"customer": self.customer,
+				"supplier": None,
+			}
+		)
+		invoice.precision = lambda _fieldname: 2
+
+		AccountsController.make_precision_loss_gl_entry(invoice, [])
+
+		get_round_off.assert_called_once_with(
+			self.company,
+			"Sales Invoice",
+			"ACC-SINV-ROUND-OFF-TEST",
+			0,
+		)
 
 	def setup_advance_accounts_in_party_master(self):
 		company = frappe.get_doc("Company", self.company)
